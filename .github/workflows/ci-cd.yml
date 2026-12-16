@@ -124,6 +124,13 @@ jobs:
       - name: Train and validate model
         run: python -m app.train
 
+      - name: Verify trained model
+        run: |
+          if [ ! -f model.joblib ]; then
+            echo "ERROR: model.joblib was not generated!"
+            exit 1
+          fi
+
       - name: Save trained model
         uses: actions/upload-artifact@v4
         with:
@@ -165,6 +172,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: trained-model
+          path: .
 
       - name: Setup Java
         uses: actions/setup-java@v4
@@ -188,11 +196,14 @@ jobs:
 
           for i in {1..30}; do
             if curl -fs http://localhost:8000/health; then
+              echo "FastAPI started successfully!"
               exit 0
             fi
+
             sleep 1
           done
 
+          echo "FastAPI failed to start."
           cat api.log
           exit 1
 
@@ -221,7 +232,7 @@ jobs:
 
       - name: Prepare application package
         run: |
-          mkdir release
+          mkdir -p release
 
           cp -r app release/
           cp requirements.txt release/
@@ -247,11 +258,57 @@ jobs:
       contents: read
 
     steps:
+
+      # ----------------------------------
+      # DOWNLOAD APPLICATION
+      # ----------------------------------
+
       - name: Download validated application
         uses: actions/download-artifact@v4
         with:
           name: application
           path: release
+
+      # ----------------------------------
+      # VALIDATE AZURE CONFIGURATION
+      # ----------------------------------
+
+      - name: Validate Azure configuration
+        env:
+          APP_NAME: ${{ vars.AZURE_WEBAPP_NAME }}
+          APP_URL: ${{ vars.AZURE_WEBAPP_URL }}
+          PUBLISH_PROFILE: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
+        run: |
+          set -e
+
+          if [ -z "$APP_NAME" ]; then
+            echo "ERROR: AZURE_WEBAPP_NAME is missing!"
+            exit 1
+          fi
+
+          if [ -z "$APP_URL" ]; then
+            echo "ERROR: AZURE_WEBAPP_URL is missing!"
+            exit 1
+          fi
+
+          if [ -z "$PUBLISH_PROFILE" ]; then
+            echo "ERROR: AZURE_WEBAPP_PUBLISH_PROFILE is missing!"
+            exit 1
+          fi
+
+          case "$APP_URL" in
+            https://*) ;;
+            *)
+              echo "ERROR: AZURE_WEBAPP_URL must start with https://"
+              exit 1
+              ;;
+          esac
+
+          echo "Azure configuration validated."
+
+      # ----------------------------------
+      # DEPLOY TO AZURE
+      # ----------------------------------
 
       - name: Deploy to Azure Web App
         uses: azure/webapps-deploy@v3
@@ -260,25 +317,58 @@ jobs:
           publish-profile: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
           package: release
 
+      # ----------------------------------
+      # SMOKE TESTS
+      # ----------------------------------
+
       - name: Smoke tests
         env:
           APP_URL: ${{ vars.AZURE_WEBAPP_URL }}
         run: |
+          set -e
+
+          APP_URL="${APP_URL%/}"
+
           echo "Waiting for application to start..."
 
-          curl --fail \
+          curl --fail --show-error --silent \
             --retry 12 \
             --retry-all-errors \
             --retry-delay 10 \
             "$APP_URL/health"
 
+          echo ""
+          echo "Health check passed!"
+
+          # Test metrics endpoint
+
           echo "Testing metrics..."
 
-          curl --fail "$APP_URL/metrics"
+          curl --fail --show-error \
+            "$APP_URL/metrics"
+
+          echo ""
+          echo "Metrics test passed!"
+
+          # Test prediction endpoint
 
           echo "Testing prediction..."
 
-          curl --fail \
+          curl --fail --show-error \
             -X POST "$APP_URL/predict" \
             -H "Content-Type: application/json" \
-            -d '{"sepal_length":5.1,"sepal_width":3.5,"petal_length":1.4,"petal_width":0.2}'
+            -d '{
+              "sepal_length": 5.1,
+              "sepal_width": 3.5,
+              "petal_length": 1.4,
+              "petal_width": 0.2
+            }'
+
+          echo ""
+          echo "Prediction test passed!"
+
+          echo ""
+          echo "=================================="
+          echo "ALL SMOKE TESTS PASSED!"
+          echo "AZURE DEPLOYMENT SUCCESSFUL!"
+          echo "=================================="
