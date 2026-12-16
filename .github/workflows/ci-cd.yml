@@ -1,3 +1,4 @@
+
 name: Iris MLOps CI-CD
 
 on:
@@ -20,11 +21,9 @@ jobs:
   # ======================================
 
   quality:
-
     runs-on: ubuntu-latest
 
     steps:
-
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -46,11 +45,9 @@ jobs:
   # ======================================
 
   tests:
-
     runs-on: ubuntu-latest
 
     steps:
-
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -75,6 +72,7 @@ jobs:
           path: |
             coverage.xml
             pytest-report.xml
+          if-no-files-found: ignore
 
 
   # ======================================
@@ -82,20 +80,20 @@ jobs:
   # ======================================
 
   sonarqube:
-
     needs: [quality, tests]
 
     runs-on: ubuntu-latest
 
     steps:
-
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - uses: actions/download-artifact@v4
+      - name: Download test reports
+        uses: actions/download-artifact@v4
         with:
           name: test-reports
+          path: reports
 
       - name: SonarQube Scan
         uses: SonarSource/sonarqube-scan-action@v6
@@ -109,13 +107,11 @@ jobs:
   # ======================================
 
   training:
-
     needs: sonarqube
 
     runs-on: ubuntu-latest
 
     steps:
-
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -143,6 +139,7 @@ jobs:
             mlflow.db
             mlruns/
             mlartifacts/
+          if-no-files-found: ignore
 
 
   # ======================================
@@ -150,13 +147,11 @@ jobs:
   # ======================================
 
   performance:
-
     needs: training
 
     runs-on: ubuntu-latest
 
     steps:
-
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
@@ -171,7 +166,8 @@ jobs:
         with:
           name: trained-model
 
-      - uses: actions/setup-java@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
@@ -197,6 +193,7 @@ jobs:
             sleep 1
           done
 
+          cat api.log
           exit 1
 
       - name: Execute JMeter
@@ -220,10 +217,12 @@ jobs:
             results.jtl
             jmeter-report/
             api.log
+          if-no-files-found: ignore
 
       - name: Prepare application package
         run: |
           mkdir release
+
           cp -r app release/
           cp requirements.txt release/
           cp model.joblib release/
@@ -240,47 +239,44 @@ jobs:
   # ======================================
 
   deploy:
-
     needs: performance
 
     runs-on: ubuntu-latest
 
     permissions:
-      id-token: write
       contents: read
 
     steps:
-
       - name: Download validated application
         uses: actions/download-artifact@v4
         with:
           name: application
           path: release
 
-      - name: Azure Login
-        uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-
-      - name: Deploy to Azure
+      - name: Deploy to Azure Web App
         uses: azure/webapps-deploy@v3
         with:
           app-name: ${{ vars.AZURE_WEBAPP_NAME }}
+          publish-profile: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
           package: release
 
       - name: Smoke tests
         env:
           APP_URL: ${{ vars.AZURE_WEBAPP_URL }}
         run: |
+          echo "Waiting for application to start..."
+
           curl --fail \
             --retry 12 \
             --retry-all-errors \
             --retry-delay 10 \
             "$APP_URL/health"
 
+          echo "Testing metrics..."
+
           curl --fail "$APP_URL/metrics"
+
+          echo "Testing prediction..."
 
           curl --fail \
             -X POST "$APP_URL/predict" \
